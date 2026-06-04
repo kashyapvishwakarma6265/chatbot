@@ -1,109 +1,187 @@
-require('dotenv').config();
-const express = require('express');
-const multer = require('multer');
-const cors = require('cors');
-const SftpClient = require('ssh2-sftp-client');
-const path = require('path');
-const fs = require('fs');
+require("dotenv").config();
+
+const express = require("express");
+const multer = require("multer");
+const cors = require("cors");
+const SftpClient = require("ssh2-sftp-client");
+const fs = require("fs");
+const path = require("path");
 
 const app = express();
 const PORT = process.env.PORT || 4000;
 
-// ─── CORS ──────────────────────────────────────────────────────────────────────
-// Allow your Vercel frontend origin. Set FRONTEND_URL in .env for production.
+/* -------------------------------------------------------------------------- */
+/*                                  CORS                                      */
+/* -------------------------------------------------------------------------- */
+
+const allowedOrigin =
+  process.env.FRONTEND_URL || "https://chatbot-beta-lime.vercel.app";
+
 app.use(
   cors({
-    origin: process.env.FRONTEND_URL || '*',
-    methods: ['GET', 'POST'],
-  })
+    origin: allowedOrigin,
+    methods: ["GET", "POST", "OPTIONS"],
+    credentials: true,
+  }),
 );
 
-// ─── Multer (in-memory storage) ────────────────────────────────────────────────
+app.options("*", cors());
+
+/* -------------------------------------------------------------------------- */
+/*                                 MULTER                                     */
+/* -------------------------------------------------------------------------- */
+
 const upload = multer({
   storage: multer.memoryStorage(),
-  limits: { fileSize: 20 * 1024 * 1024 }, // 20 MB per file
+  limits: {
+    fileSize: 20 * 1024 * 1024, // 20MB
+  },
   fileFilter: (_req, file, cb) => {
-    if (file.mimetype === 'application/pdf') {
+    if (file.mimetype === "application/pdf") {
       cb(null, true);
     } else {
-      cb(new Error('Only PDF files are allowed'), false);
+      cb(new Error("Only PDF files are allowed"));
     }
   },
 });
 
-// ─── Health check ──────────────────────────────────────────────────────────────
-app.get('/health', (_req, res) => res.json({ status: 'ok' }));
+/* -------------------------------------------------------------------------- */
+/*                               HEALTH CHECK                                 */
+/* -------------------------------------------------------------------------- */
 
-// ─── Upload endpoint ───────────────────────────────────────────────────────────
+app.get("/health", (_req, res) => {
+  res.status(200).json({
+    success: true,
+    status: "running",
+    timestamp: new Date().toISOString(),
+  });
+});
+
+/* -------------------------------------------------------------------------- */
+/*                                 UPLOAD                                     */
+/* -------------------------------------------------------------------------- */
+
 app.post(
-  '/upload',
+  "/upload",
   upload.fields([
-    { name: 'urea', maxCount: 1 },
-    { name: 'dap', maxCount: 1 },
+    { name: "urea", maxCount: 1 },
+    { name: "dap", maxCount: 1 },
   ]),
   async (req, res) => {
+    console.log("=================================");
+    console.log("Upload request received");
+    console.log("Time:", new Date().toISOString());
+    console.log("=================================");
+
     const files = req.files || {};
 
     if (!files.urea && !files.dap) {
-      return res.status(400).json({ success: false, message: 'No files received.' });
+      return res.status(400).json({
+        success: false,
+        message: "No PDF files uploaded",
+      });
     }
 
     const sftp = new SftpClient();
 
     try {
-      // ── SFTP connection ──────────────────────────────────────────────────────
-      await sftp.connect({
-        host: process.env.SFTP_HOST || '182.66.92.170',
-        port: parseInt(process.env.SFTP_PORT || '2222'),
-        username: process.env.SFTP_USER || 'devops',
-        privateKey: fs.readFileSync(
-          process.env.SFTP_KEY_PATH || path.join(__dirname, 'keys', 'id_ed25519')
-        ),
-      });
+      console.log("Preparing SFTP connection...");
 
-      const remoteDir =
-        process.env.SFTP_REMOTE_DIR || '/home/devops/Apps/MaidcAutoBot/services/files/';
+      const keyPath =
+        process.env.SFTP_KEY_PATH || path.join(__dirname, "keys", "id_ed25519");
 
-      const uploaded = [];
-
-      // ── Upload UREA ──────────────────────────────────────────────────────────
-      if (files.urea) {
-        const ureaBuffer = files.urea[0].buffer;
-        await sftp.put(ureaBuffer, remoteDir + 'urea.pdf');
-        uploaded.push('urea.pdf');
+      if (!fs.existsSync(keyPath)) {
+        throw new Error(`Private key not found: ${keyPath}`);
       }
 
-      // ── Upload DAP ───────────────────────────────────────────────────────────
-      if (files.dap) {
-        const dapBuffer = files.dap[0].buffer;
-        await sftp.put(dapBuffer, remoteDir + 'dap.pdf');
-        uploaded.push('dap.pdf');
+      const privateKey = fs.readFileSync(keyPath);
+
+      console.log("Connecting to SFTP...");
+      console.log("Host:", process.env.SFTP_HOST);
+      console.log("Port:", process.env.SFTP_PORT);
+      console.log("User:", process.env.SFTP_USER);
+
+      await sftp.connect({
+        host: process.env.SFTP_HOST,
+        port: parseInt(process.env.SFTP_PORT || "22"),
+        username: process.env.SFTP_USER,
+        privateKey,
+        readyTimeout: 30000,
+      });
+
+      console.log("SFTP Connected Successfully");
+
+      const remoteDir =
+        process.env.SFTP_REMOTE_DIR ||
+        "/home/devops/Apps/MaidcAutoBot/services/files/";
+
+      const uploadedFiles = [];
+
+      /* ------------------------------- UREA PDF ------------------------------ */
+
+      if (files.urea?.length) {
+        console.log("Uploading urea.pdf");
+
+        await sftp.put(files.urea[0].buffer, `${remoteDir}urea.pdf`);
+
+        uploadedFiles.push("urea.pdf");
+      }
+
+      /* -------------------------------- DAP PDF ----------------------------- */
+
+      if (files.dap?.length) {
+        console.log("Uploading dap.pdf");
+
+        await sftp.put(files.dap[0].buffer, `${remoteDir}dap.pdf`);
+
+        uploadedFiles.push("dap.pdf");
       }
 
       await sftp.end();
 
-      return res.json({
+      console.log("Upload Complete:", uploadedFiles);
+
+      return res.status(200).json({
         success: true,
-        message: `Successfully uploaded: ${uploaded.join(', ')}`,
-        files: uploaded,
+        files: uploadedFiles,
+        message: `Uploaded successfully: ${uploadedFiles.join(", ")}`,
       });
-    } catch (err) {
-      console.error('SFTP error:', err.message);
-      try { await sftp.end(); } catch (_) {}
+    } catch (error) {
+      console.error("=================================");
+      console.error("UPLOAD ERROR");
+      console.error(error);
+      console.error("=================================");
+
+      try {
+        await sftp.end();
+      } catch (_) {}
+
       return res.status(500).json({
         success: false,
-        message: 'Upload failed: ' + err.message,
+        error: error.message,
       });
     }
-  }
+  },
 );
 
-// ─── Global error handler ──────────────────────────────────────────────────────
+/* -------------------------------------------------------------------------- */
+/*                              ERROR HANDLER                                 */
+/* -------------------------------------------------------------------------- */
+
 app.use((err, _req, res, _next) => {
-  console.error(err.message);
-  res.status(400).json({ success: false, message: err.message });
+  console.error("Global Error:", err);
+
+  return res.status(400).json({
+    success: false,
+    message: err.message,
+  });
 });
 
+/* -------------------------------------------------------------------------- */
+/*                                SERVER START                                */
+/* -------------------------------------------------------------------------- */
+
 app.listen(PORT, () => {
-  console.log(`✅  Backend running on http://localhost:${PORT}`);
+  console.log(`Server running on port ${PORT}`);
+  console.log(`Allowed Origin: ${allowedOrigin}`);
 });
